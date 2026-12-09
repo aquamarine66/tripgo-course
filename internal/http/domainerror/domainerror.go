@@ -68,9 +68,8 @@ var (
 	}
 )
 
-// Problem переводит доменную или валидационную ошибку в HTTP-статус и тело
-// api.Problem (RFC 9457). Это единственное место транспортного слоя, где
-// классифицируются ошибки: тексты ошибок БД и SQL наружу никогда не попадают.
+// переводим доменную или валидационную ошибку в HTTP-статус и тело Problem (RFC 9457),
+// чтобы наружу не утекали детали SQL и базы
 func Problem(err error, instance string) (int, api.Problem) {
 	var valErr *domaintrip.ValidationError
 	var paramErr *api.InvalidParamFormatError
@@ -92,8 +91,7 @@ func Problem(err error, instance string) (int, api.Problem) {
 	}
 }
 
-// Write классифицирует ошибку через Problem, логирует 5xx ошибки и отправляет
-// ответ в application/problem+json.
+// классифицируем ошибку, пишем 5xx в лог и отправляем problem+json клиенту
 func Write(w http.ResponseWriter, r *http.Request, logger *slog.Logger, err error) {
 	status, body := Problem(err, r.URL.Path)
 	if status >= http.StatusInternalServerError && logger != nil {
@@ -106,26 +104,25 @@ func Write(w http.ResponseWriter, r *http.Request, logger *slog.Logger, err erro
 	writeBody(w, status, body)
 }
 
-// WriteNotImplemented отдаёт 501 в формате problem+json для заглушек будущих работ.
+// отдаём 501 problem+json для заглушек будущих методов
 func WriteNotImplemented(w http.ResponseWriter, r *http.Request, detail string) {
 	status, body := buildProblem(kindNotImplemented, detail, r.URL.Path)
 	writeBody(w, status, body)
 }
 
-// NotFoundHandler отдаёт 404 в формате problem+json для неизвестных маршрутов.
+// отдаём 404 problem+json для неизвестных маршрутов
 func NotFoundHandler(w http.ResponseWriter, r *http.Request) {
 	status, body := buildProblem(kindNotFound, "Route not found", r.URL.Path)
 	writeBody(w, status, body)
 }
 
-// MethodNotAllowedHandler отдаёт 405 в формате problem+json при неподдерживаемом методе.
+// отдаём 405 problem+json при неподдерживаемом HTTP-методе
 func MethodNotAllowedHandler(w http.ResponseWriter, r *http.Request) {
 	status, body := buildProblem(kindMethodNotAllowed, "Method is not allowed", r.URL.Path)
 	writeBody(w, status, body)
 }
 
-// ParamErrorHandler — обработчик ошибок разбора path/header-параметров для
-// сгенерированного chi-роутера (например, когда tripId не является UUID).
+// перехватываем ошибки разбора path/header-параметров роутера (например, невалидный UUID)
 func ParamErrorHandler(logger *slog.Logger) func(w http.ResponseWriter, r *http.Request, err error) {
 	return func(w http.ResponseWriter, r *http.Request, err error) {
 		var paramErr *api.InvalidParamFormatError

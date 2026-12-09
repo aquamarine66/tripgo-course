@@ -1,182 +1,163 @@
 package push
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"net"
-	"net/http"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
-	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
+	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
 	"go.opentelemetry.io/otel/metric/noop"
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
+
+	pushv1 "github.com/aquamarine66/tripgo-course/internal/generated/push/v1"
 )
 
 const (
-	pushPath          = "/api/v1/push"
-	kindRequestPos    = "REQUEST_POSITION"
-	maxErrorBodyBytes = 4096
+	kindMethodSendPush = "/tripgo.push.v1.PushService/SendPush"
 )
 
-// базовые ошибки гейтвея, чтобы различать сбой сети, 4xx и 5xx
+// базовые ошибки grpc-гейтвея для явного различения отказов в логах и проверках
 var (
-	ErrTransport    = errors.New("push service transport error")
-	ErrClientStatus = errors.New("push service 4xx error")
-	ErrServerStatus = errors.New("push service 5xx error")
+	ErrUnavailable       = errors.New("push service unavailable")
+	ErrDeadlineExceeded  = errors.New("push service deadline exceeded")
+	ErrResourceExhausted = errors.New("push service rate limited")
+	ErrUnexpectedStatus  = errors.New("push service unexpected status")
 )
 
-// подробная ошибка ответа push-сервиса с кодом статуса и телом
+// ошибка вызова push-service с точным grpc-кодом и текстом ответа
 type StatusError struct {
-	StatusCode int
-	Body       string
-	RetryAfter time.Duration
+	Code codes.Code
+	Msg  string
 }
 
 func (e *StatusError) Error() string {
-	if e.Body != "" {
-		return fmt.Sprintf("push service returned status %d: %s", e.StatusCode, e.Body)
+	if e.Msg != "" {
+		return fmt.Sprintf("push service grpc error (%s): %s", e.Code.String(), e.Msg)
 	}
-	return fmt.Sprintf("push service returned status %d", e.StatusCode)
+	return fmt.Sprintf("push service grpc error (%s)", e.Code.String())
 }
 
 func (e *StatusError) Unwrap() error {
-	if e.StatusCode >= http.StatusInternalServerError {
-		return ErrServerStatus
+	switch e.Code {
+	case codes.Unavailable:
+		return ErrUnavailable
+	case codes.DeadlineExceeded:
+		return ErrDeadlineExceeded
+	case codes.ResourceExhausted:
+		return ErrResourceExhausted
+	default:
+		return ErrUnexpectedStatus
 	}
-	return ErrClientStatus
 }
 
-// параметры http-клиента push-сервиса
+// наблюдатель длительности исходящих grpc-запросов
+type clientMetrics interface {
+	ObserveRPCClientDuration(ctx context.Context, seconds float64, method, statusCode string)
+}
+
+// настройки grpc-клиента push-service
 type Config struct {
-	BaseURL        string
+	Target         string
 	Timeout        time.Duration
 	TracerProvider trace.TracerProvider
 	Propagator     propagation.TextMapPropagator
+	Metrics        clientMetrics
+	DialOptions    []grpc.DialOption
 }
 
-// http-гейтвей для отправки команд в push-service
+// grpc-гейтвей для отправки команд на устройство водителя через push-service
 type Client struct {
-	baseURL    string
-	httpClient *http.Client
+	conn    *grpc.ClientConn
+	client  pushv1.PushServiceClient
+	timeout time.Duration
+	metrics clientMetrics
 }
 
-type pushRequest struct {
-	RequestID   string            `json:"request_id"`
-	RecipientID string            `json:"recipient_id"`
-	Kind        string            `json:"kind"`
-	Data        map[string]string `json:"data,omitempty"`
-}
-
-// создаём клиент со своим http.Client и транспортом otelhttp для трейсинга исходящих вызовов
+// создаём долгоживущее grpc-соединение с инструментированием otelgrpc для сквозной трассировки
 func New(cfg Config) (*Client, error) {
-	baseURL := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
-	if baseURL == "" {
-		return nil, errors.New("push gateway base url is required")
+	target := strings.TrimSpace(cfg.Target)
+	if target == "" {
+		return nil, errors.New("push gateway target address is required")
+	}
+	if cfg.Timeout <= 0 {
+		return nil, fmt.Errorf("push gateway timeout must be positive, got %s", cfg.Timeout)
 	}
 
-	timeout := cfg.Timeout
-	if timeout <= 0 {
-		timeout = time.Second
-	}
-
-	baseTransport := &http.Transport{
-		Proxy: http.ProxyFromEnvironment,
-		DialContext: (&net.Dialer{
-			Timeout:   timeout,
-			KeepAlive: 30 * time.Second,
-		}).DialContext,
-		MaxIdleConns:          100,
-		MaxIdleConnsPerHost:   20,
-		IdleConnTimeout:       90 * time.Second,
-		TLSHandshakeTimeout:   timeout,
-		ResponseHeaderTimeout: timeout,
-		ExpectContinueTimeout: time.Second,
-	}
-
-	opts := []otelhttp.Option{
-		otelhttp.WithMeterProvider(noop.NewMeterProvider()),
-		otelhttp.WithSpanNameFormatter(func(_ string, r *http.Request) string {
-			return r.Method + " " + pushPath
-		}),
+	otelOpts := []otelgrpc.Option{
+		otelgrpc.WithMeterProvider(noop.NewMeterProvider()),
 	}
 	if cfg.TracerProvider != nil {
-		opts = append(opts, otelhttp.WithTracerProvider(cfg.TracerProvider))
+		otelOpts = append(otelOpts, otelgrpc.WithTracerProvider(cfg.TracerProvider))
 	}
 	if cfg.Propagator != nil {
-		opts = append(opts, otelhttp.WithPropagators(cfg.Propagator))
+		otelOpts = append(otelOpts, otelgrpc.WithPropagators(cfg.Propagator))
+	}
+
+	dialOpts := make([]grpc.DialOption, 0, 2+len(cfg.DialOptions))
+	dialOpts = append(dialOpts,
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithStatsHandler(otelgrpc.NewClientHandler(otelOpts...)),
+	)
+	dialOpts = append(dialOpts, cfg.DialOptions...)
+
+	conn, err := grpc.NewClient(target, dialOpts...)
+	if err != nil {
+		return nil, fmt.Errorf("create push grpc client: %w", err)
 	}
 
 	return &Client{
-		baseURL: baseURL,
-		httpClient: &http.Client{
-			Timeout:   timeout,
-			Transport: otelhttp.NewTransport(baseTransport, opts...),
-		},
+		conn:    conn,
+		client:  pushv1.NewPushServiceClient(conn),
+		timeout: cfg.Timeout,
+		metrics: cfg.Metrics,
 	}, nil
 }
 
-// отправляем команду REQUEST_POSITION водителю для указанной поездки
+// отправляем команду REQUEST_POSITION водителю для указанной поездки с таймаутом PUSH_REQUEST_TIMEOUT
 func (c *Client) RequestPosition(ctx context.Context, tripID, driverID uuid.UUID) error {
-	payload := pushRequest{
-		RequestID:   uuid.NewString(),
-		RecipientID: driverID.String(),
-		Kind:        kindRequestPos,
+	reqCtx, cancel := context.WithTimeout(ctx, c.timeout)
+	defer cancel()
+
+	req := &pushv1.SendPushRequest{
+		RequestId:   uuid.NewString(),
+		RecipientId: driverID.String(),
+		Kind:        pushv1.PushKind_PUSH_KIND_REQUEST_POSITION,
 		Data: map[string]string{
 			"trip_id": tripID.String(),
 		},
 	}
 
-	body, err := json.Marshal(payload)
-	if err != nil {
-		return fmt.Errorf("marshal push request: %w", err)
+	started := time.Now()
+	_, err := c.client.SendPush(reqCtx, req)
+	dur := time.Since(started).Seconds()
+
+	st := status.Convert(err)
+	if c.metrics != nil {
+		c.metrics.ObserveRPCClientDuration(ctx, dur, kindMethodSendPush, st.Code().String())
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+pushPath, bytes.NewReader(body))
-	if err != nil {
-		return fmt.Errorf("build push http request: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json")
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("%w: %w", ErrTransport, err)
-	}
-	defer func() {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxErrorBodyBytes))
-		_ = resp.Body.Close()
-	}()
-
-	if resp.StatusCode == http.StatusAccepted {
+	if err == nil {
 		return nil
 	}
 
-	snippet, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
-	statusErr := &StatusError{
-		StatusCode: resp.StatusCode,
-		Body:       strings.TrimSpace(string(snippet)),
+	return &StatusError{
+		Code: st.Code(),
+		Msg:  st.Message(),
 	}
-	if ra := strings.TrimSpace(resp.Header.Get("Retry-After")); ra != "" {
-		if secs, parseErr := strconv.Atoi(ra); parseErr == nil && secs > 0 {
-			statusErr.RetryAfter = time.Duration(secs) * time.Second
-		}
-	}
-
-	return statusErr
 }
 
-// закрываем простаивающие keep-alive соединения при остановке сервиса
-func (c *Client) Close() {
-	if c == nil || c.httpClient == nil {
-		return
+// закрываем grpc-соединение при остановке сервиса
+func (c *Client) Close() error {
+	if c == nil || c.conn == nil {
+		return nil
 	}
-	c.httpClient.CloseIdleConnections()
+	return c.conn.Close()
 }

@@ -23,4 +23,12 @@ type (
 	tripMetrics interface {
 		IncTripCompleted(ctx context.Context)
 	}
+
+	eventPublisher interface {
+		PublishTripCompleted(ctx context.Context, event model.TripCompletedEvent) error
+	}
+
+	streamCloser interface {
+		CloseTrip(tripID uuid.UUID)
+	}
 )

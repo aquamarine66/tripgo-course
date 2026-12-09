@@ -24,13 +24,13 @@ var tripColumns = []string{
 	"started_at", "finished_at", "last_position_at", "created_at", "updated_at",
 }
 
-// Repository — PostgreSQL-репозиторий поездок и журнала переходов статуса.
+// postgres-репозиторий поездок и журнала переходов статуса
 type Repository struct {
 	pool         *pgxpool.Pool
 	queryTimeout time.Duration
 }
 
-// New создаёт репозиторий поездок.
+// создаём репозиторий поездок с общим таймаутом на sql-запросы
 func New(pool *pgxpool.Pool, queryTimeout time.Duration) *Repository {
 	return &Repository{
 		pool:         pool,
