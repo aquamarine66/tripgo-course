@@ -13,14 +13,14 @@ import (
 	"github.com/aquamarine66/tripgo-course/internal/http/trip/response"
 )
 
-// Handler обрабатывает запрос POST /api/v1/trips.
+// обрабатывает запрос POST /api/v1/trips
 type Handler struct {
 	useCase useCase
 	logger  *slog.Logger
 	schema  *openapi3.Schema
 }
 
-// New создаёт хендлер создания поездки и загружает схему TripData из встроенной спецификации OpenAPI.
+// создаём хендлер создания поездки и достаём схему TripData из OpenAPI
 func New(uc useCase, logger *slog.Logger) (*Handler, error) {
 	spec, err := api.GetSpec()
 	if err != nil {
@@ -39,7 +39,7 @@ func New(uc useCase, logger *slog.Logger) (*Handler, error) {
 	}, nil
 }
 
-// Handle валидирует тело запроса, вызывает юзкейс и пишет 201 Created с заголовком Location.
+// валидируем тело запроса, вызываем юзкейс и отвечаем 201 Created с заголовком Location
 func (h *Handler) Handle(w http.ResponseWriter, r *http.Request) {
 	in, err := decodeRequest(w, r, h.schema)
 	if err != nil {

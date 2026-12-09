@@ -184,3 +184,91 @@ func TestUseCase_Execute_NilUUID(t *testing.T) {
 		t.Fatalf("expected ValidationError, got %v", err)
 	}
 }
+
+func TestUseCase_Execute_PublishesEventAndIgnoresPublishError(t *testing.T) {
+	t.Parallel()
+
+	t.Run("publishes TripCompletedEvent and closes streams", func(t *testing.T) {
+		t.Parallel()
+
+		ctrl := gomock.NewController(t)
+		repo := NewMocktripRepository(ctrl)
+		txm := NewMocktxManager(ctrl)
+		metrics := NewMocktripMetrics(ctrl)
+		pub := NewMockeventPublisher(ctrl)
+		closer := NewMockstreamCloser(ctrl)
+
+		id := uuid.New()
+		tr := activeTrip(id)
+
+		txm.EXPECT().
+			Do(gomock.Any(), gomock.Any()).
+			DoAndReturn(func(ctx context.Context, fn func(context.Context) error) error {
+				return fn(ctx)
+			})
+		repo.EXPECT().GetByIDForUpdate(gomock.Any(), id).Return(tr, nil)
+		repo.EXPECT().Update(gomock.Any(), gomock.Any()).Return(nil)
+		repo.EXPECT().AddStatusHistory(gomock.Any(), gomock.Any()).Return(nil)
+		closer.EXPECT().CloseTrip(id)
+		pub.EXPECT().PublishTripCompleted(gomock.Any(), gomock.Any()).
+			DoAndReturn(func(_ context.Context, ev model.TripCompletedEvent) error {
+				if ev.EventID == uuid.Nil {
+					t.Error("expected generated EventID")
+				}
+				if ev.EventType != "trip.completed" {
+					t.Errorf("EventType=%q, want trip.completed", ev.EventType)
+				}
+				if ev.TripID != id || ev.UserID != tr.UserID || ev.DriverID != tr.DriverID || ev.Price != tr.Price {
+					t.Errorf("unexpected event payload: %+v", ev)
+				}
+				if ev.FinishedAt.IsZero() || ev.OccurredAt.IsZero() {
+					t.Errorf("expected non-zero timestamps in event: %+v", ev)
+				}
+				return nil
+			})
+		metrics.EXPECT().IncTripCompleted(gomock.Any())
+
+		uc := finish.New(repo, txm, metrics, nil,
+			finish.WithEventPublisher(pub),
+			finish.WithStreamCloser(closer),
+		)
+		got, err := uc.Execute(context.Background(), id)
+		if err != nil {
+			t.Fatalf("Execute() error: %v", err)
+		}
+		if got.Status != string(domaintrip.StatusCompleted) {
+			t.Fatalf("status=%q, want completed", got.Status)
+		}
+	})
+
+	t.Run("publish failure does not fail FinishTrip", func(t *testing.T) {
+		t.Parallel()
+
+		ctrl := gomock.NewController(t)
+		repo := NewMocktripRepository(ctrl)
+		txm := NewMocktxManager(ctrl)
+		metrics := NewMocktripMetrics(ctrl)
+		pub := NewMockeventPublisher(ctrl)
+
+		id := uuid.New()
+		txm.EXPECT().
+			Do(gomock.Any(), gomock.Any()).
+			DoAndReturn(func(ctx context.Context, fn func(context.Context) error) error {
+				return fn(ctx)
+			})
+		repo.EXPECT().GetByIDForUpdate(gomock.Any(), id).Return(activeTrip(id), nil)
+		repo.EXPECT().Update(gomock.Any(), gomock.Any()).Return(nil)
+		repo.EXPECT().AddStatusHistory(gomock.Any(), gomock.Any()).Return(nil)
+		pub.EXPECT().PublishTripCompleted(gomock.Any(), gomock.Any()).Return(errors.New("kafka down"))
+		metrics.EXPECT().IncTripCompleted(gomock.Any())
+
+		uc := finish.New(repo, txm, metrics, nil, finish.WithEventPublisher(pub))
+		got, err := uc.Execute(context.Background(), id)
+		if err != nil {
+			t.Fatalf("expected FinishTrip to succeed even if publish fails, got %v", err)
+		}
+		if got.Status != string(domaintrip.StatusCompleted) {
+			t.Fatalf("status=%q, want completed", got.Status)
+		}
+	})
+}

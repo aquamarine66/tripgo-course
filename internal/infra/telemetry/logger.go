@@ -38,8 +38,7 @@ func (h *traceHandler) WithGroup(name string) slog.Handler {
 	return &traceHandler{inner: h.inner.WithGroup(name)}
 }
 
-// NewLogger создаёт JSON-логгер slog, пишущий в stdout с уровнем из LOG_LEVEL,
-// постоянным полем service и автоматической подстановкой trace_id и span_id из ctx.
+// настраиваем json-логгер slog в stdout с подстановкой trace_id и span_id из контекста
 func NewLogger(serviceName, levelStr string) *slog.Logger {
 	base := slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
 		Level: parseLogLevel(levelStr),
