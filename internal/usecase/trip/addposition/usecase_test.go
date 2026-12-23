@@ -229,3 +229,48 @@ func TestUseCase_Execute_RepositoryErrorsSkipCancelAndMetrics(t *testing.T) {
 		}
 	})
 }
+
+func TestUseCase_Execute_BroadcastsPosition(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	repo := NewMockpositionRepository(ctrl)
+	txm := NewMocktxManager(ctrl)
+	canceler := NewMockqueueCanceler(ctrl)
+	metrics := NewMockpositionMetrics(ctrl)
+	broadcaster := NewMockpositionBroadcaster(ctrl)
+
+	tripID := uuid.New()
+	now := time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC)
+
+	txm.EXPECT().Do(gomock.Any(), gomock.Any()).
+		DoAndReturn(func(ctx context.Context, fn func(context.Context) error) error {
+			return fn(ctx)
+		})
+	repo.EXPECT().GetByIDForUpdate(gomock.Any(), tripID).Return(&model.Trip{
+		ID:     tripID,
+		Status: string(domaintrip.StatusActive),
+	}, nil)
+	repo.EXPECT().SavePosition(gomock.Any(), gomock.Any()).Return(nil)
+	repo.EXPECT().UpdateLastPositionAt(gomock.Any(), tripID, now).Return(nil)
+	canceler.EXPECT().Cancel(tripID)
+	broadcaster.EXPECT().Publish(gomock.Any()).Do(func(pos model.TripPosition) {
+		if pos.TripID != tripID {
+			t.Errorf("broadcasted TripID=%v, want %v", pos.TripID, tripID)
+		}
+	})
+	metrics.EXPECT().IncPositionSaved(gomock.Any())
+
+	uc := New(repo, txm, canceler, metrics, WithBroadcaster(broadcaster))
+	uc.now = func() time.Time { return now }
+
+	_, err := uc.Execute(t.Context(), model.CreatePositionInput{
+		TripID:     tripID,
+		Latitude:   59.93,
+		Longitude:  30.33,
+		RecordedAt: now,
+	})
+	if err != nil {
+		t.Fatalf("Execute() error: %v", err)
+	}
+}

@@ -4,16 +4,16 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"net/url"
 	"os"
 	"strconv"
 	"strings"
 	"time"
 )
 
-// конфиг сервиса, всё читаем только из переменных окружения
+// конфиг сервиса, все параметры подтягиваются из переменных окружения
 type Config struct {
 	HTTPAddr        string
+	GRPCAddr        string
 	DatabaseURL     string
 	LogLevel        string
 	ShutdownTimeout time.Duration
@@ -41,16 +41,23 @@ type Config struct {
 	OTelTracesSampler    string
 	OTelTracesSamplerArg float64
 
-	// настройки опроса устаревших поездок и гейтвея пушей
+	// настройки опроса устаревших поездок и grpc-гейтвея пушей
 	PositionCheckInterval time.Duration
 	PositionStaleAfter    time.Duration
 	PositionWorkers       int
 	PositionQueueSize     int
-	PushHTTPURL           string
+	PushGRPCAddr          string
 	PushRequestTimeout    time.Duration
+
+	// настройки kafka (redpanda) для событий и команд
+	BrokerBrokers        []string
+	TripEventsTopic      string
+	TripCommandsTopic    string
+	TripCommandsDLQTopic string
+	ConsumerGroup        string
 }
 
-// читаем переменные окружения и валидируем значения до старта сервиса
+// читаем переменные окружения и проверяем корректность до старта сервиса
 func Load() (*Config, error) {
 	p := &parser{}
 
@@ -58,6 +65,7 @@ func Load() (*Config, error) {
 
 	cfg := &Config{
 		HTTPAddr:        p.str("HTTP_ADDR", ":8080"),
+		GRPCAddr:        p.str("GRPC_ADDR", ":9091"),
 		DatabaseURL:     p.required("DATABASE_URL"),
 		LogLevel:        p.oneOf("LOG_LEVEL", "info", "debug", "info", "warn", "error"),
 		ShutdownTimeout: p.duration("SHUTDOWN_TIMEOUT", 10*time.Second),
@@ -74,7 +82,7 @@ func Load() (*Config, error) {
 		DBMaxConnLifetime: p.duration("DATABASE_MAX_CONN_LIFETIME", 30*time.Minute),
 
 		OTelServiceName:      p.str("OTEL_SERVICE_NAME", "trip-service"),
-		OTelServiceVersion:   p.str("OTEL_SERVICE_VERSION", "0.3.0"),
+		OTelServiceVersion:   p.str("OTEL_SERVICE_VERSION", "0.4.0"),
 		OTelServiceNamespace: ns,
 		OTelEnvironment:      env,
 		OTelExporterEndpoint: os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT"),
@@ -95,8 +103,14 @@ func Load() (*Config, error) {
 		PositionStaleAfter:    p.duration("POSITION_STALE_AFTER", 60*time.Second),
 		PositionWorkers:       p.positiveInt("POSITION_WORKERS", 4),
 		PositionQueueSize:     p.positiveInt("POSITION_QUEUE_SIZE", 100),
-		PushHTTPURL:           p.httpURL("PUSH_HTTP_URL"),
+		PushGRPCAddr:          p.hostPort("PUSH_GRPC_ADDR"),
 		PushRequestTimeout:    p.duration("PUSH_REQUEST_TIMEOUT", time.Second),
+
+		BrokerBrokers:        p.csvRequired("BROKER_BROKERS"),
+		TripEventsTopic:      p.str("TRIP_EVENTS_TOPIC", "trip.events.v1"),
+		TripCommandsTopic:    p.str("TRIP_COMMANDS_TOPIC", "trip.commands.v1"),
+		TripCommandsDLQTopic: p.str("TRIP_COMMANDS_DLQ_TOPIC", "trip.commands.v1.dlq"),
+		ConsumerGroup:        p.str("CONSUMER_GROUP", "trip-service"),
 	}
 
 	if cfg.DBMaxConns < 1 {
@@ -144,32 +158,52 @@ type parser struct {
 }
 
 func (p *parser) str(key, def string) string {
-	if v := os.Getenv(key); v != "" {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
 		return v
 	}
 	return def
 }
 
 func (p *parser) required(key string) string {
-	v := os.Getenv(key)
+	v := strings.TrimSpace(os.Getenv(key))
 	if v == "" {
 		p.errs = append(p.errs, fmt.Errorf("%s is required", key))
 	}
 	return v
 }
 
-func (p *parser) httpURL(key string) string {
+func (p *parser) hostPort(key string) string {
 	v := strings.TrimSpace(os.Getenv(key))
 	if v == "" {
 		p.errs = append(p.errs, fmt.Errorf("%s is required", key))
 		return ""
 	}
-	u, err := url.ParseRequestURI(v)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		p.errs = append(p.errs, fmt.Errorf("%s must be a valid http(s) URL, got %q", key, v))
+	if !strings.Contains(v, ":") {
+		p.errs = append(p.errs, fmt.Errorf("%s must be in host:port format, got %q", key, v))
 		return ""
 	}
-	return strings.TrimRight(v, "/")
+	return v
+}
+
+func (p *parser) csvRequired(key string) []string {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		p.errs = append(p.errs, fmt.Errorf("%s is required", key))
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		trimmed := strings.TrimSpace(part)
+		if trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	if len(out) == 0 {
+		p.errs = append(p.errs, fmt.Errorf("%s must contain at least one address", key))
+		return nil
+	}
+	return out
 }
 
 func (p *parser) oneOf(key, def string, allowed ...string) string {

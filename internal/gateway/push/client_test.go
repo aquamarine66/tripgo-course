@@ -2,10 +2,9 @@ package push_test
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"net/http"
-	"net/http/httptest"
+	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -13,9 +12,92 @@ import (
 	"go.opentelemetry.io/otel/propagation"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
+	"google.golang.org/grpc/test/bufconn"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/aquamarine66/tripgo-course/internal/gateway/push"
+	pushv1 "github.com/aquamarine66/tripgo-course/internal/generated/push/v1"
 )
+
+type stubPushServer struct {
+	pushv1.UnimplementedPushServiceServer
+	fn func(ctx context.Context, req *pushv1.SendPushRequest) (*pushv1.SendPushResponse, error)
+}
+
+func (s *stubPushServer) SendPush(ctx context.Context, req *pushv1.SendPushRequest) (*pushv1.SendPushResponse, error) {
+	return s.fn(ctx, req)
+}
+
+type recordedMetric struct {
+	method     string
+	statusCode string
+}
+
+type spyMetrics struct {
+	mu      sync.Mutex
+	records []recordedMetric
+}
+
+func (m *spyMetrics) ObserveRPCClientDuration(_ context.Context, _ float64, method, statusCode string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.records = append(m.records, recordedMetric{method: method, statusCode: statusCode})
+}
+
+func (m *spyMetrics) last() recordedMetric {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.records[len(m.records)-1]
+}
+
+func startBufConnPushServer(t *testing.T, srv pushv1.PushServiceServer) *bufconn.Listener {
+	t.Helper()
+
+	lis := bufconn.Listen(1 << 20)
+	grpcSrv := grpc.NewServer()
+	pushv1.RegisterPushServiceServer(grpcSrv, srv)
+
+	go func() {
+		_ = grpcSrv.Serve(lis)
+	}()
+	t.Cleanup(func() {
+		grpcSrv.Stop()
+		_ = lis.Close()
+	})
+	return lis
+}
+
+func newTestClient(t *testing.T, lis *bufconn.Listener, timeout time.Duration, m *spyMetrics, tp *sdktrace.TracerProvider) *push.Client {
+	t.Helper()
+
+	cfg := push.Config{
+		Target:     "passthrough:///bufnet",
+		Timeout:    timeout,
+		Metrics:    m,
+		Propagator: propagation.TraceContext{},
+		DialOptions: []grpc.DialOption{
+			grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+				return lis.DialContext(ctx)
+			}),
+		},
+	}
+	if tp != nil {
+		cfg.TracerProvider = tp
+	}
+
+	c, err := push.New(cfg)
+	if err != nil {
+		t.Fatalf("push.New() error: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = c.Close()
+	})
+	return c
+}
 
 func TestClient_RequestPosition_SuccessAndTracePropagation(t *testing.T) {
 	t.Parallel()
@@ -24,137 +106,122 @@ func TestClient_RequestPosition_SuccessAndTracePropagation(t *testing.T) {
 	driverID := uuid.New()
 
 	var (
-		gotMethod      string
-		gotPath        string
-		gotTraceParent string
-		gotBody        map[string]any
+		gotReq    *pushv1.SendPushRequest
+		gotTraceP string
 	)
-
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotMethod = r.Method
-		gotPath = r.URL.Path
-		gotTraceParent = r.Header.Get("Traceparent")
-		if err := json.NewDecoder(r.Body).Decode(&gotBody); err != nil {
-			t.Errorf("decode request body: %v", err)
-		}
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusAccepted)
-		_, _ = w.Write([]byte(`{"message_id":"m1","accepted_at":"2026-09-01T10:00:00Z"}`))
-	}))
-	t.Cleanup(srv.Close)
+	lis := startBufConnPushServer(t, &stubPushServer{
+		fn: func(ctx context.Context, req *pushv1.SendPushRequest) (*pushv1.SendPushResponse, error) {
+			gotReq = req
+			if md, ok := metadata.FromIncomingContext(ctx); ok {
+				vals := md.Get("traceparent")
+				if len(vals) > 0 {
+					gotTraceP = vals[0]
+				}
+			}
+			return &pushv1.SendPushResponse{
+				MessageId:  "msg-1",
+				AcceptedAt: timestamppb.Now(),
+			}, nil
+		},
+	})
 
 	exporter := tracetest.NewInMemoryExporter()
 	tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exporter))
 	t.Cleanup(func() { _ = tp.Shutdown(t.Context()) })
 
-	client, err := push.New(push.Config{
-		BaseURL:        srv.URL,
-		Timeout:        time.Second,
-		TracerProvider: tp,
-		Propagator:     propagation.TraceContext{},
-	})
-	if err != nil {
-		t.Fatalf("push.New(): %v", err)
-	}
-	t.Cleanup(client.Close)
+	m := &spyMetrics{}
+	client := newTestClient(t, lis, time.Second, m, tp)
 
-	if err := client.RequestPosition(t.Context(), tripID, driverID); err != nil {
+	ctx, span := tp.Tracer("test").Start(t.Context(), "parent-op")
+	defer span.End()
+
+	if err := client.RequestPosition(ctx, tripID, driverID); err != nil {
 		t.Fatalf("RequestPosition() error: %v", err)
 	}
 
-	if gotMethod != http.MethodPost || gotPath != "/api/v1/push" {
-		t.Fatalf("got %s %s, want POST /api/v1/push", gotMethod, gotPath)
+	if gotReq.GetRecipientId() != driverID.String() {
+		t.Fatalf("RecipientId=%q, want %q", gotReq.GetRecipientId(), driverID.String())
 	}
-	if gotTraceParent == "" {
-		t.Fatal("expected W3C traceparent header to be propagated")
+	if gotReq.GetKind() != pushv1.PushKind_PUSH_KIND_REQUEST_POSITION {
+		t.Fatalf("Kind=%v, want REQUEST_POSITION", gotReq.GetKind())
 	}
-	if gotBody["kind"] != "REQUEST_POSITION" {
-		t.Fatalf("kind=%v, want REQUEST_POSITION", gotBody["kind"])
+	if gotReq.GetData()["trip_id"] != tripID.String() {
+		t.Fatalf("data.trip_id=%q, want %q", gotReq.GetData()["trip_id"], tripID.String())
 	}
-	if gotBody["recipient_id"] != driverID.String() {
-		t.Fatalf("recipient_id=%v, want %s", gotBody["recipient_id"], driverID)
-	}
-	if gotBody["request_id"] == "" {
-		t.Fatal("expected non-empty request_id")
-	}
-	data, ok := gotBody["data"].(map[string]any)
-	if !ok || data["trip_id"] != tripID.String() {
-		t.Fatalf("data=%v, want trip_id=%s", gotBody["data"], tripID)
+	if gotTraceP == "" {
+		t.Fatal("expected W3C traceparent header to be propagated in gRPC metadata")
 	}
 
-	spans := exporter.GetSpans()
-	if len(spans) != 1 || spans[0].Name != "POST /api/v1/push" {
-		t.Fatalf("expected 1 client span POST /api/v1/push, got %+v", spans)
+	rec := m.last()
+	if rec.method != "/tripgo.push.v1.PushService/SendPush" || rec.statusCode != codes.OK.String() {
+		t.Fatalf("unexpected metric: %+v", rec)
 	}
 }
 
-func TestClient_RequestPosition_Distinguishes4xx5xxAndTransportErrors(t *testing.T) {
+func TestClient_RequestPosition_DistinguishesErrorCodes(t *testing.T) {
 	t.Parallel()
 
-	t.Run("429 client error", func(t *testing.T) {
-		t.Parallel()
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			w.Header().Set("Retry-After", "5")
-			w.WriteHeader(http.StatusTooManyRequests)
-			_, _ = w.Write([]byte("rate limited"))
-		}))
-		t.Cleanup(srv.Close)
+	tests := []struct {
+		name     string
+		grpcCode codes.Code
+		wantErr  error
+	}{
+		{
+			name:     "unavailable",
+			grpcCode: codes.Unavailable,
+			wantErr:  push.ErrUnavailable,
+		},
+		{
+			name:     "resource exhausted",
+			grpcCode: codes.ResourceExhausted,
+			wantErr:  push.ErrResourceExhausted,
+		},
+		{
+			name:     "deadline exceeded",
+			grpcCode: codes.DeadlineExceeded,
+			wantErr:  push.ErrDeadlineExceeded,
+		},
+	}
 
-		client, err := push.New(push.Config{BaseURL: srv.URL, Timeout: time.Second})
-		if err != nil {
-			t.Fatalf("push.New(): %v", err)
-		}
-		t.Cleanup(client.Close)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 
-		err = client.RequestPosition(t.Context(), uuid.New(), uuid.New())
-		if !errors.Is(err, push.ErrClientStatus) {
-			t.Fatalf("expected ErrClientStatus, got %v", err)
-		}
-		var statusErr *push.StatusError
-		if !errors.As(err, &statusErr) || statusErr.StatusCode != http.StatusTooManyRequests || statusErr.RetryAfter != 5*time.Second {
-			t.Fatalf("unexpected status error: %+v", statusErr)
-		}
+			lis := startBufConnPushServer(t, &stubPushServer{
+				fn: func(_ context.Context, _ *pushv1.SendPushRequest) (*pushv1.SendPushResponse, error) {
+					return nil, status.Error(tc.grpcCode, "simulated error")
+				},
+			})
+
+			m := &spyMetrics{}
+			client := newTestClient(t, lis, time.Second, m, nil)
+
+			err := client.RequestPosition(t.Context(), uuid.New(), uuid.New())
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("expected errors.Is(err, %v), got %v", tc.wantErr, err)
+			}
+			if rec := m.last(); rec.statusCode != tc.grpcCode.String() {
+				t.Fatalf("metric statusCode=%q, want %q", rec.statusCode, tc.grpcCode.String())
+			}
+		})
+	}
+}
+
+func TestClient_RequestPosition_AppliesTimeout(t *testing.T) {
+	t.Parallel()
+
+	lis := startBufConnPushServer(t, &stubPushServer{
+		fn: func(ctx context.Context, _ *pushv1.SendPushRequest) (*pushv1.SendPushResponse, error) {
+			<-ctx.Done()
+			return nil, status.FromContextError(ctx.Err()).Err()
+		},
 	})
 
-	t.Run("503 server error", func(t *testing.T) {
-		t.Parallel()
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			w.WriteHeader(http.StatusServiceUnavailable)
-			_, _ = w.Write([]byte("unavailable"))
-		}))
-		t.Cleanup(srv.Close)
+	m := &spyMetrics{}
+	client := newTestClient(t, lis, 40*time.Millisecond, m, nil)
 
-		client, err := push.New(push.Config{BaseURL: srv.URL, Timeout: time.Second})
-		if err != nil {
-			t.Fatalf("push.New(): %v", err)
-		}
-		t.Cleanup(client.Close)
-
-		err = client.RequestPosition(t.Context(), uuid.New(), uuid.New())
-		if !errors.Is(err, push.ErrServerStatus) {
-			t.Fatalf("expected ErrServerStatus, got %v", err)
-		}
-	})
-
-	t.Run("transport error on canceled context", func(t *testing.T) {
-		t.Parallel()
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			w.WriteHeader(http.StatusAccepted)
-		}))
-		srv.Close()
-
-		client, err := push.New(push.Config{BaseURL: srv.URL, Timeout: 200 * time.Millisecond})
-		if err != nil {
-			t.Fatalf("push.New(): %v", err)
-		}
-		t.Cleanup(client.Close)
-
-		ctx, cancel := context.WithCancel(t.Context())
-		cancel()
-
-		err = client.RequestPosition(ctx, uuid.New(), uuid.New())
-		if !errors.Is(err, push.ErrTransport) {
-			t.Fatalf("expected ErrTransport, got %v", err)
-		}
-	})
+	err := client.RequestPosition(t.Context(), uuid.New(), uuid.New())
+	if !errors.Is(err, push.ErrDeadlineExceeded) {
+		t.Fatalf("expected ErrDeadlineExceeded on timeout, got %v", err)
+	}
 }

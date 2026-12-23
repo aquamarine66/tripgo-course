@@ -8,9 +8,15 @@ import (
 	"go.opentelemetry.io/otel/metric"
 )
 
-const attrResult = "result"
+const (
+	attrResult         = "result"
+	attrRPCMethod      = "rpc.method"
+	attrRPCStatusCode  = "rpc.grpc.status_code"
+	attrMsgDestination = "messaging.destination.name"
+	attrEventType      = "event_type"
+)
 
-// набор всех метрик сервиса из каталога observability.md
+// все метрики сервиса по каталогу observability.md
 type Metrics struct {
 	HTTPRequestDuration metric.Float64Histogram
 	HTTPActiveRequests  metric.Int64UpDownCounter
@@ -23,6 +29,13 @@ type Metrics struct {
 	PositionWorkersActive   metric.Int64Gauge
 	PositionRequests        metric.Int64Counter
 	PositionRequestDuration metric.Float64Histogram
+
+	RPCServerDuration        metric.Float64Histogram
+	RPCClientDuration        metric.Float64Histogram
+	MessagingPublishDuration metric.Float64Histogram
+	EventsPublished          metric.Int64Counter
+	CommandsConsumed         metric.Int64Counter
+	ConsumerLag              metric.Int64Gauge
 }
 
 // регистрируем все метрики сервиса в переданном meter
@@ -117,17 +130,77 @@ func NewMetrics(meter metric.Meter) (*Metrics, error) {
 		return nil, fmt.Errorf("create tripgo.position_requests.duration: %w", err)
 	}
 
+	rpcServerDuration, err := meter.Float64Histogram(
+		"rpc.server.duration",
+		metric.WithUnit("s"),
+		metric.WithDescription("Duration of inbound gRPC calls in seconds"),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("create rpc.server.duration: %w", err)
+	}
+
+	rpcClientDuration, err := meter.Float64Histogram(
+		"rpc.client.duration",
+		metric.WithUnit("s"),
+		metric.WithDescription("Duration of outbound gRPC calls in seconds"),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("create rpc.client.duration: %w", err)
+	}
+
+	messagingPublishDuration, err := meter.Float64Histogram(
+		"messaging.publish.duration",
+		metric.WithUnit("s"),
+		metric.WithDescription("Duration of Kafka publish operations in seconds"),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("create messaging.publish.duration: %w", err)
+	}
+
+	eventsPublished, err := meter.Int64Counter(
+		"tripgo.events.published",
+		metric.WithUnit("{event}"),
+		metric.WithDescription("Total number of published domain events by type and result"),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("create tripgo.events.published: %w", err)
+	}
+
+	commandsConsumed, err := meter.Int64Counter(
+		"tripgo.commands.consumed",
+		metric.WithUnit("{command}"),
+		metric.WithDescription("Total number of consumed commands by processing outcome"),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("create tripgo.commands.consumed: %w", err)
+	}
+
+	consumerLag, err := meter.Int64Gauge(
+		"tripgo.consumer.lag",
+		metric.WithUnit("{message}"),
+		metric.WithDescription("Current consumer group lag across assigned topic partitions"),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("create tripgo.consumer.lag: %w", err)
+	}
+
 	return &Metrics{
-		HTTPRequestDuration:     reqDuration,
-		HTTPActiveRequests:      activeReqs,
-		TripsCreated:            tripsCreated,
-		TripsCompleted:          tripsCompleted,
-		PositionsSaved:          positionsSaved,
-		StaleChecks:             staleChecks,
-		PositionQueueSize:       queueSize,
-		PositionWorkersActive:   workersActive,
-		PositionRequests:        posRequests,
-		PositionRequestDuration: posReqDuration,
+		HTTPRequestDuration:      reqDuration,
+		HTTPActiveRequests:       activeReqs,
+		TripsCreated:             tripsCreated,
+		TripsCompleted:           tripsCompleted,
+		PositionsSaved:           positionsSaved,
+		StaleChecks:              staleChecks,
+		PositionQueueSize:        queueSize,
+		PositionWorkersActive:    workersActive,
+		PositionRequests:         posRequests,
+		PositionRequestDuration:  posReqDuration,
+		RPCServerDuration:        rpcServerDuration,
+		RPCClientDuration:        rpcClientDuration,
+		MessagingPublishDuration: messagingPublishDuration,
+		EventsPublished:          eventsPublished,
+		CommandsConsumed:         commandsConsumed,
+		ConsumerLag:              consumerLag,
 	}, nil
 }
 
@@ -179,7 +252,7 @@ func (m *Metrics) SetPositionWorkersActive(ctx context.Context, active int64) {
 	m.PositionWorkersActive.Record(ctx, active)
 }
 
-// фиксируем результат попытки запросить координату: success, error или dropped
+// фиксируем результат попытки запросить координату: success, error или cancelled
 func (m *Metrics) IncPositionRequest(ctx context.Context, result string) {
 	if m == nil {
 		return
@@ -193,4 +266,63 @@ func (m *Metrics) ObservePositionRequestDuration(ctx context.Context, seconds fl
 		return
 	}
 	m.PositionRequestDuration.Record(ctx, seconds, metric.WithAttributes(attribute.String(attrResult, result)))
+}
+
+// записываем длительность входящего grpc-запроса
+func (m *Metrics) ObserveRPCServerDuration(ctx context.Context, seconds float64, method, statusCode string) {
+	if m == nil {
+		return
+	}
+	m.RPCServerDuration.Record(ctx, seconds, metric.WithAttributes(
+		attribute.String(attrRPCMethod, method),
+		attribute.String(attrRPCStatusCode, statusCode),
+	))
+}
+
+// записываем длительность исходящего grpc-вызова
+func (m *Metrics) ObserveRPCClientDuration(ctx context.Context, seconds float64, method, statusCode string) {
+	if m == nil {
+		return
+	}
+	m.RPCClientDuration.Record(ctx, seconds, metric.WithAttributes(
+		attribute.String(attrRPCMethod, method),
+		attribute.String(attrRPCStatusCode, statusCode),
+	))
+}
+
+// записываем длительность публикации сообщения в топик брокера
+func (m *Metrics) ObserveMessagingPublishDuration(ctx context.Context, seconds float64, destination string) {
+	if m == nil {
+		return
+	}
+	m.MessagingPublishDuration.Record(ctx, seconds, metric.WithAttributes(
+		attribute.String(attrMsgDestination, destination),
+	))
+}
+
+// увеличиваем счётчик опубликованных событий (ok или error)
+func (m *Metrics) IncEventPublished(ctx context.Context, eventType, result string) {
+	if m == nil {
+		return
+	}
+	m.EventsPublished.Add(ctx, 1, metric.WithAttributes(
+		attribute.String(attrEventType, eventType),
+		attribute.String(attrResult, result),
+	))
+}
+
+// увеличиваем счётчик обработанных команд (ok, duplicate или dlq)
+func (m *Metrics) IncCommandConsumed(ctx context.Context, result string) {
+	if m == nil {
+		return
+	}
+	m.CommandsConsumed.Add(ctx, 1, metric.WithAttributes(attribute.String(attrResult, result)))
+}
+
+// обновляем текущий лаг консьюмер-группы по топику команд
+func (m *Metrics) SetConsumerLag(ctx context.Context, lag int64) {
+	if m == nil {
+		return
+	}
+	m.ConsumerLag.Record(ctx, lag)
 }

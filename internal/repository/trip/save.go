@@ -12,8 +12,7 @@ import (
 	"github.com/aquamarine66/tripgo-course/internal/model"
 )
 
-// Save вставляет новую поездку в таблицу trips.
-// Нарушение частичного уникального индекса на driver_id переводится в domaintrip.ErrDriverBusy.
+// вставляем новую поездку; конфликт по активной поездке водителя переводим в ErrDriverBusy
 func (r *Repository) Save(ctx context.Context, trip *model.Trip) error {
 	ctx, cancel := context.WithTimeout(ctx, r.queryTimeout)
 	defer cancel()
@@ -47,7 +46,7 @@ func (r *Repository) Save(ctx context.Context, trip *model.Trip) error {
 	return nil
 }
 
-// Update сохраняет изменённое состояние поездки (например, при завершении).
+// обновляем состояние поездки (например, при завершении)
 func (r *Repository) Update(ctx context.Context, trip *model.Trip) error {
 	ctx, cancel := context.WithTimeout(ctx, r.queryTimeout)
 	defer cancel()
@@ -73,7 +72,7 @@ func (r *Repository) Update(ctx context.Context, trip *model.Trip) error {
 	return nil
 }
 
-// AddStatusHistory записывает переход статуса в таблицу trip_status_history.
+// сохраняем запись о переходе статуса в историю
 func (r *Repository) AddStatusHistory(ctx context.Context, change model.StatusChange) error {
 	ctx, cancel := context.WithTimeout(ctx, r.queryTimeout)
 	defer cancel()

@@ -128,13 +128,16 @@ func TestPool_DuplicateTripNotEnqueuedTwice(t *testing.T) {
 			return nil
 		}).Times(1)
 
-	p := New(Config{
+	p, err := New(Config{
 		CheckInterval:      time.Second,
 		StaleAfter:         time.Minute,
 		Workers:            1,
 		QueueSize:          4,
 		PushRequestTimeout: time.Second,
 	}, finder, pusher, metrics, nil, nil)
+	if err != nil {
+		t.Fatalf("New() error: %v", err)
+	}
 	p.newTicker = func(time.Duration) ticker { return tk }
 
 	p.Start(t.Context())
@@ -186,13 +189,16 @@ func TestPool_CancelBetweenEnqueueAndProcessSkipsPush(t *testing.T) {
 		}).Times(1)
 	// для canceled вызов RequestPosition не ожидается вообще
 
-	p := New(Config{
+	p, err := New(Config{
 		CheckInterval:      time.Second,
 		StaleAfter:         time.Minute,
 		Workers:            1,
 		QueueSize:          4,
 		PushRequestTimeout: time.Second,
 	}, finder, pusher, metrics, nil, nil)
+	if err != nil {
+		t.Fatalf("New() error: %v", err)
+	}
 	p.newTicker = func(time.Duration) ticker { return tk }
 
 	p.Start(t.Context())
@@ -206,6 +212,7 @@ func TestPool_CancelBetweenEnqueueAndProcessSkipsPush(t *testing.T) {
 	p.Cancel(canceled.TripID)
 	close(releaseBlocker)
 	waitEvent(t, metrics.reqNotify, "blocker finished")
+	waitEvent(t, metrics.reqNotify, "cancelled task")
 
 	p.StopScanner()
 	if err := p.WaitWorkers(t.Context()); err != nil {
@@ -214,6 +221,9 @@ func TestPool_CancelBetweenEnqueueAndProcessSkipsPush(t *testing.T) {
 
 	if got := metrics.requestCount(resultSuccess); got != 1 {
 		t.Fatalf("success requests=%d, want 1", got)
+	}
+	if got := metrics.requestCount(resultCancelled); got != 1 {
+		t.Fatalf("cancelled requests=%d, want 1", got)
 	}
 }
 
@@ -244,13 +254,16 @@ func TestPool_QueueOverflowDropsWithoutBlockingScanner(t *testing.T) {
 			return nil
 		}).AnyTimes()
 
-	p := New(Config{
+	p, err := New(Config{
 		CheckInterval:      time.Second,
 		StaleAfter:         time.Minute,
 		Workers:            1,
 		QueueSize:          2,
 		PushRequestTimeout: time.Second,
 	}, finder, pusher, metrics, nil, nil)
+	if err != nil {
+		t.Fatalf("New() error: %v", err)
+	}
 	p.newTicker = func(time.Duration) ticker { return tk }
 
 	p.Start(t.Context())
@@ -270,8 +283,8 @@ func TestPool_QueueOverflowDropsWithoutBlockingScanner(t *testing.T) {
 	if dropped := metrics.staleCount(resultDropped); dropped == 0 {
 		t.Fatalf("expected dropped stale checks > 0, got 0")
 	}
-	if droppedReq := metrics.requestCount(resultDropped); droppedReq == 0 {
-		t.Fatalf("expected dropped position requests > 0, got 0")
+	if droppedReq := metrics.requestCount(resultDropped); droppedReq != 0 {
+		t.Fatalf("position_requests should not count dropped (no request attempt), got %d", droppedReq)
 	}
 
 	close(releaseWorkers)
@@ -331,13 +344,16 @@ func TestPool_ProcessesTasksWithFixedWorkersAndSpanLink(t *testing.T) {
 	tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exporter))
 	t.Cleanup(func() { _ = tp.Shutdown(t.Context()) })
 
-	p := New(Config{
+	p, err := New(Config{
 		CheckInterval:      time.Second,
 		StaleAfter:         time.Minute,
 		Workers:            numWorkers,
 		QueueSize:          numTasks,
 		PushRequestTimeout: time.Second,
 	}, finder, pusher, metrics, tp.Tracer("test"), nil)
+	if err != nil {
+		t.Fatalf("New() error: %v", err)
+	}
 	p.newTicker = func(time.Duration) ticker { return tk }
 
 	p.Start(t.Context())
@@ -400,13 +416,16 @@ func TestPool_StopsCleanlyOnContextCancel(t *testing.T) {
 	pusher := NewMockpushClient(ctrl)
 	tk := newFakeTicker()
 
-	p := New(Config{
+	p, err := New(Config{
 		CheckInterval:      time.Second,
 		StaleAfter:         time.Minute,
 		Workers:            4,
 		QueueSize:          16,
 		PushRequestTimeout: time.Second,
 	}, finder, pusher, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("New() error: %v", err)
+	}
 	p.newTicker = func(time.Duration) ticker { return tk }
 
 	ctx, cancel := context.WithCancel(t.Context())
@@ -439,13 +458,16 @@ func TestPool_PushErrorDoesNotCrashWorker(t *testing.T) {
 			Return(nil),
 	)
 
-	p := New(Config{
+	p, err := New(Config{
 		CheckInterval:      time.Second,
 		StaleAfter:         time.Minute,
 		Workers:            1,
 		QueueSize:          4,
 		PushRequestTimeout: time.Second,
 	}, finder, pusher, metrics, nil, nil)
+	if err != nil {
+		t.Fatalf("New() error: %v", err)
+	}
 	p.newTicker = func(time.Duration) ticker { return tk }
 
 	p.Start(t.Context())
@@ -453,6 +475,56 @@ func TestPool_PushErrorDoesNotCrashWorker(t *testing.T) {
 
 	firstRes := waitEvent(t, metrics.reqNotify, "first task")
 	secondRes := waitEvent(t, metrics.reqNotify, "second task")
+	if firstRes != resultError || secondRes != resultSuccess {
+		t.Fatalf("got results [%s, %s], want [error, success]", firstRes, secondRes)
+	}
+
+	p.StopScanner()
+	if err := p.WaitWorkers(t.Context()); err != nil {
+		t.Fatalf("WaitWorkers() error: %v", err)
+	}
+}
+
+// проверяем, что паника внутри RequestPosition ловится recover'ом и воркер берёт следующую задачу
+func TestPool_PanicInPushDoesNotCrashWorker(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	finder := NewMockstaleTripFinder(ctrl)
+	pusher := NewMockpushClient(ctrl)
+	metrics := newSyncMetrics()
+	tk := newFakeTicker()
+
+	first := model.StaleTrip{TripID: uuid.New(), DriverID: uuid.New()}
+	second := model.StaleTrip{TripID: uuid.New(), DriverID: uuid.New()}
+
+	finder.EXPECT().FindStaleActive(gomock.Any(), gomock.Any()).
+		Return([]model.StaleTrip{first, second}, nil).Times(1)
+
+	gomock.InOrder(
+		pusher.EXPECT().RequestPosition(gomock.Any(), first.TripID, first.DriverID).
+			DoAndReturn(func(_ context.Context, _, _ uuid.UUID) error {
+				panic("boom in push client")
+			}),
+		pusher.EXPECT().RequestPosition(gomock.Any(), second.TripID, second.DriverID).
+			Return(nil),
+	)
+
+	p, err := New(Config{
+		CheckInterval:      time.Second,
+		StaleAfter:         time.Minute,
+		Workers:            1,
+		QueueSize:          4,
+		PushRequestTimeout: time.Second,
+	}, finder, pusher, metrics, nil, nil)
+	if err != nil {
+		t.Fatalf("New() error: %v", err)
+	}
+	p.newTicker = func(time.Duration) ticker { return tk }
+
+	p.Start(t.Context())
+	tk.tick(t)
+
+	firstRes := waitEvent(t, metrics.reqNotify, "first panic task")
+	secondRes := waitEvent(t, metrics.reqNotify, "second task after panic")
 	if firstRes != resultError || secondRes != resultSuccess {
 		t.Fatalf("got results [%s, %s], want [error, success]", firstRes, secondRes)
 	}

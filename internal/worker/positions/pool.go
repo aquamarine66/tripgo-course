@@ -3,7 +3,9 @@ package positions
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
+	"runtime/debug"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -23,9 +25,10 @@ const (
 	resultDropped   = "dropped"
 	resultSuccess   = "success"
 	resultError     = "error"
+	resultCancelled = "cancelled"
 )
 
-// настройки сканера, очереди и пула воркеров
+// параметры сканера, очереди и пула воркеров
 type Config struct {
 	CheckInterval      time.Duration
 	StaleAfter         time.Duration
@@ -74,7 +77,7 @@ type Pool struct {
 	workersWG       sync.WaitGroup
 }
 
-// собираем компонент опроса устаревших поездок
+// собираем компонент опроса устаревших поездок; невалидный конфиг не маскируем дефолтами
 func New(
 	cfg Config,
 	finder staleTripFinder,
@@ -82,24 +85,30 @@ func New(
 	metrics poolMetrics,
 	tracer trace.Tracer,
 	logger *slog.Logger,
-) *Pool {
+) (*Pool, error) {
 	if cfg.CheckInterval <= 0 {
-		cfg.CheckInterval = 30 * time.Second
+		return nil, fmt.Errorf("check interval must be positive, got %s", cfg.CheckInterval)
 	}
 	if cfg.StaleAfter <= 0 {
-		cfg.StaleAfter = 60 * time.Second
+		return nil, fmt.Errorf("stale after must be positive, got %s", cfg.StaleAfter)
 	}
 	if cfg.Workers < 1 {
-		cfg.Workers = 4
+		return nil, fmt.Errorf("workers must be >= 1, got %d", cfg.Workers)
 	}
 	if cfg.QueueSize < 1 {
-		cfg.QueueSize = 100
+		return nil, fmt.Errorf("queue size must be >= 1, got %d", cfg.QueueSize)
 	}
 	if cfg.PushRequestTimeout <= 0 {
-		cfg.PushRequestTimeout = time.Second
+		return nil, fmt.Errorf("push request timeout must be positive, got %s", cfg.PushRequestTimeout)
+	}
+	if finder == nil || pusher == nil {
+		return nil, errors.New("finder and pusher dependencies are required")
 	}
 	if tracer == nil {
 		tracer = noop.NewTracerProvider().Tracer("positions")
+	}
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
 	}
 
 	return &Pool{
@@ -114,7 +123,7 @@ func New(
 		},
 		queue:   make(chan task, cfg.QueueSize),
 		pending: make(map[uuid.UUID]uint64, cfg.QueueSize),
-	}
+	}, nil
 }
 
 // запускаем фиксированное число воркеров и одну фоновую горутину сканера
@@ -129,12 +138,10 @@ func (p *Pool) Start(ctx context.Context) {
 		p.workerCancel = workerCancel
 		p.mu.Unlock()
 
-		if p.logger != nil {
-			p.logger.InfoContext(ctx, "position worker pool started",
-				"workers", p.cfg.Workers,
-				"queue_size", p.cfg.QueueSize,
-			)
-		}
+		p.logger.InfoContext(ctx, "position worker pool started",
+			"workers", p.cfg.Workers,
+			"queue_size", p.cfg.QueueSize,
+		)
 
 		for range p.cfg.Workers {
 			p.workersWG.Add(1)
@@ -187,13 +194,11 @@ func (p *Pool) WaitWorkers(ctx context.Context) error {
 
 	p.cancelWorkers()
 
-	if p.logger != nil {
-		logCtx := context.WithoutCancel(ctx)
-		if waitErr != nil {
-			p.logger.WarnContext(logCtx, "position worker pool stopped on timeout", "error", waitErr)
-		} else {
-			p.logger.InfoContext(logCtx, "position worker pool stopped")
-		}
+	logCtx := context.WithoutCancel(ctx)
+	if waitErr != nil {
+		p.logger.WarnContext(logCtx, "position worker pool stopped on timeout", "error", waitErr)
+	} else {
+		p.logger.InfoContext(logCtx, "position worker pool stopped")
 	}
 
 	return waitErr
@@ -213,18 +218,14 @@ func (p *Pool) runScanner(ctx context.Context) {
 	defer func() {
 		tk.Stop()
 		close(p.queue)
-		if p.logger != nil {
-			p.logger.InfoContext(context.WithoutCancel(ctx), "position scanner stopped")
-		}
+		p.logger.InfoContext(context.WithoutCancel(ctx), "position scanner stopped")
 		p.scannerWG.Done()
 	}()
 
-	if p.logger != nil {
-		p.logger.InfoContext(ctx, "position scanner started",
-			"check_interval", p.cfg.CheckInterval.String(),
-			"stale_after", p.cfg.StaleAfter.String(),
-		)
-	}
+	p.logger.InfoContext(ctx, "position scanner started",
+		"check_interval", p.cfg.CheckInterval.String(),
+		"stale_after", p.cfg.StaleAfter.String(),
+	)
 
 	for {
 		select {
@@ -250,26 +251,35 @@ func (p *Pool) scanOnce(ctx context.Context) {
 		}
 		span.RecordError(err)
 		span.SetStatus(codes.Error, err.Error())
-		if p.logger != nil {
-			p.logger.ErrorContext(scanCtx, "failed to find stale active trips", "error", err)
-		}
+		p.logger.ErrorContext(scanCtx, "failed to find stale active trips", "error", err)
 		return
 	}
 
 	span.SetAttributes(attribute.Int("tripgo.stale.count", len(trips)))
 	sourceSpanCtx := span.SpanContext()
 
+	dropped := 0
 	for _, st := range trips {
-		p.enqueue(scanCtx, st, sourceSpanCtx)
+		if p.enqueue(scanCtx, st, sourceSpanCtx) {
+			dropped++
+		}
+	}
+
+	// пишем один warn на весь тик при переполнении, чтобы не залить логи под нагрузкой
+	if dropped > 0 {
+		p.logger.WarnContext(scanCtx, "position request queue is full, tasks dropped",
+			"dropped", dropped,
+			"queue_capacity", p.cfg.QueueSize,
+		)
 	}
 }
 
-func (p *Pool) enqueue(ctx context.Context, st model.StaleTrip, sourceSpanCtx trace.SpanContext) {
+func (p *Pool) enqueue(ctx context.Context, st model.StaleTrip, sourceSpanCtx trace.SpanContext) (dropped bool) {
 	p.mu.Lock()
 	if _, exists := p.pending[st.TripID]; exists {
 		p.mu.Unlock()
 		p.incStaleCheck(ctx, resultDuplicate)
-		return
+		return false
 	}
 
 	p.nextToken++
@@ -289,20 +299,14 @@ func (p *Pool) enqueue(ctx context.Context, st model.StaleTrip, sourceSpanCtx tr
 
 		p.setQueueSize(ctx, qLen)
 		p.incStaleCheck(ctx, resultQueued)
+		return false
 	default:
 		qLen := int64(len(p.queue))
 		p.mu.Unlock()
 
 		p.setQueueSize(ctx, qLen)
 		p.incStaleCheck(ctx, resultDropped)
-		p.incPositionRequest(ctx, resultDropped)
-		if p.logger != nil {
-			p.logger.WarnContext(ctx, "position request queue is full, dropping task",
-				"trip_id", st.TripID.String(),
-				"driver_id", st.DriverID.String(),
-				"queue_size", qLen,
-			)
-		}
+		return true
 	}
 }
 
@@ -328,6 +332,7 @@ func (p *Pool) processTask(ctx context.Context, t task) {
 
 	p.setQueueSize(ctx, qLen)
 	if !shouldRun {
+		p.incPositionRequest(ctx, resultCancelled)
 		return
 	}
 	defer p.clearPending(t)
@@ -359,7 +364,7 @@ func (p *Pool) processTask(ctx context.Context, t task) {
 	defer cancel()
 
 	started := time.Now()
-	err := p.pusher.RequestPosition(reqCtx, t.tripID, t.driverID)
+	err, panicked := p.safeRequestPosition(reqCtx, t)
 	dur := time.Since(started).Seconds()
 
 	if err != nil {
@@ -367,7 +372,7 @@ func (p *Pool) processTask(ctx context.Context, t task) {
 		span.SetStatus(codes.Error, err.Error())
 		p.incPositionRequest(taskCtx, resultError)
 		p.observeRequestDuration(taskCtx, dur, resultError)
-		if p.logger != nil {
+		if !panicked {
 			p.logger.WarnContext(taskCtx, "push service request failed",
 				"trip_id", t.tripID.String(),
 				"driver_id", t.driverID.String(),
@@ -379,6 +384,23 @@ func (p *Pool) processTask(ctx context.Context, t task) {
 
 	p.incPositionRequest(taskCtx, resultSuccess)
 	p.observeRequestDuration(taskCtx, dur, resultSuccess)
+}
+
+func (p *Pool) safeRequestPosition(ctx context.Context, t task) (err error, panicked bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			panicked = true
+			err = fmt.Errorf("panic in position worker: %v", r)
+			p.logger.ErrorContext(ctx, "position worker recovered from panic",
+				"trip_id", t.tripID.String(),
+				"driver_id", t.driverID.String(),
+				"panic", r,
+				"stack", string(debug.Stack()),
+			)
+		}
+	}()
+
+	return p.pusher.RequestPosition(ctx, t.tripID, t.driverID), false
 }
 
 func (p *Pool) clearPending(t task) {

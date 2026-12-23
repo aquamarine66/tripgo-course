@@ -114,7 +114,7 @@ func TestRepository_TransactionRollbackOnSecondInsertFailure(t *testing.T) {
 		if err := repo.Save(ctx, tr); err != nil {
 			return err
 		}
-		// Нарушаем CHECK (to_status IN ('active', 'completed')) во второй таблице
+		// специально нарушаем CHECK во второй таблице для отката транзакции
 		return repo.AddStatusHistory(ctx, model.StatusChange{
 			TripID:    tr.ID,
 			ToStatus:  "invalid_status",

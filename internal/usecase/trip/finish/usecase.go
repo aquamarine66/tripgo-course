@@ -12,23 +12,46 @@ import (
 	"github.com/aquamarine66/tripgo-course/internal/model"
 )
 
-// UseCase завершает активную поездку и записывает переход в журнал.
-type UseCase struct {
-	repo      tripRepository
-	txManager txManager
-	metrics   tripMetrics
-	logger    *slog.Logger
-	now       func() time.Time
+const eventTypeTripCompleted = "trip.completed"
+
+// дополнительная опция настройки юзкейса завершения поездки
+type Option func(*UseCase)
+
+// подключаем публикатор события о завершении поездки в брокер
+func WithEventPublisher(p eventPublisher) Option {
+	return func(u *UseCase) {
+		u.publisher = p
+	}
 }
 
-// New создаёт юзкейс завершения поездки.
+// подключаем закрытие активных стримов WatchTripPositions при завершении поездки
+func WithStreamCloser(c streamCloser) Option {
+	return func(u *UseCase) {
+		u.streamCloser = c
+	}
+}
+
+// завершает активную поездку, пишет переход в журнал и публикует событие
+type UseCase struct {
+	repo         tripRepository
+	txManager    txManager
+	metrics      tripMetrics
+	logger       *slog.Logger
+	publisher    eventPublisher
+	streamCloser streamCloser
+	now          func() time.Time
+	newEventID   func() uuid.UUID
+}
+
+// собираем юзкейс завершения поездки
 func New(
 	repo tripRepository,
 	txManager txManager,
 	metrics tripMetrics,
 	logger *slog.Logger,
+	opts ...Option,
 ) *UseCase {
-	return &UseCase{
+	uc := &UseCase{
 		repo:      repo,
 		txManager: txManager,
 		metrics:   metrics,
@@ -36,11 +59,17 @@ func New(
 		now: func() time.Time {
 			return time.Now().UTC().Truncate(time.Microsecond)
 		},
+		newEventID: uuid.New,
 	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(uc)
+		}
+	}
+	return uc
 }
 
-// Execute читает поездку с блокировкой строки внутри транзакции, выполняет
-// доменный переход Finish и сохраняет обновлённую поездку вместе с записью в журнале.
+// читаем поездку с блокировкой строки в транзакции, меняем статус и сохраняем с историей
 func (u *UseCase) Execute(ctx context.Context, id uuid.UUID) (*model.Trip, error) {
 	if id == uuid.Nil {
 		return nil, domaintrip.NewValidationError("tripId", "tripId must be a non-empty UUID")
@@ -76,6 +105,32 @@ func (u *UseCase) Execute(ctx context.Context, id uuid.UUID) (*model.Trip, error
 	})
 	if err != nil {
 		return nil, fmt.Errorf("finish trip: %w", err)
+	}
+
+	if u.streamCloser != nil {
+		u.streamCloser.CloseTrip(result.ID)
+	}
+
+	if u.publisher != nil {
+		event := model.TripCompletedEvent{
+			EventID:    u.newEventID(),
+			EventType:  eventTypeTripCompleted,
+			TripID:     result.ID,
+			UserID:     result.UserID,
+			DriverID:   result.DriverID,
+			Price:      result.Price,
+			StartedAt:  result.StartedAt.UTC(),
+			FinishedAt: finishedAt,
+			OccurredAt: u.now(),
+		}
+		if pubErr := u.publisher.PublishTripCompleted(ctx, event); pubErr != nil && u.logger != nil {
+			// поездку в базе не откатываем — клиент должен получить успешный ответ
+			u.logger.ErrorContext(ctx, "failed to publish trip completed event",
+				"trip_id", result.ID.String(),
+				"event_id", event.EventID.String(),
+				"error", pubErr,
+			)
+		}
 	}
 
 	if u.metrics != nil {

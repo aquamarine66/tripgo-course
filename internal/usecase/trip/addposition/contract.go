@@ -28,3 +28,7 @@ type queueCanceler interface {
 type positionMetrics interface {
 	IncPositionSaved(ctx context.Context)
 }
+
+type positionBroadcaster interface {
+	Publish(pos model.TripPosition)
+}

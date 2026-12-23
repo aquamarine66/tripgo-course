@@ -15,21 +15,20 @@ const defaultTxOpTimeout = 3 * time.Second
 
 type txKey struct{}
 
-// Querier объединяет методы *pgxpool.Pool и pgx.Tx, чтобы репозиторий
-// одинаково работал как внутри транзакции, так и напрямую через пул.
+// общий интерфейс для пула соединений и открытой транзакции pgx
 type Querier interface {
 	Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error)
 	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
 	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
 }
 
-// Manager управляет транзакциями через context.Context, не раскрывая pgx бизнес-логике.
+// менеджер транзакций на контексте, чтобы бизнес-слой не зависел от pgx
 type Manager struct {
 	pool     *pgxpool.Pool
 	isoLevel pgx.TxIsoLevel
 }
 
-// NewManager создаёт менеджер транзакций с уровнем изоляции READ COMMITTED.
+// создаём менеджер транзакций с уровнем изоляции READ COMMITTED
 func NewManager(pool *pgxpool.Pool) *Manager {
 	return &Manager{
 		pool:     pool,
@@ -37,11 +36,7 @@ func NewManager(pool *pgxpool.Pool) *Manager {
 	}
 }
 
-// Do выполняет fn внутри транзакции:
-//   - fn вернула nil → COMMIT;
-//   - fn вернула ошибку → ROLLBACK и возврат ошибки;
-//   - fn запаниковала → ROLLBACK и повторный panic;
-//   - вложенный Do переиспользует уже открытую транзакцию из ctx.
+// выполняем переданную функцию внутри транзакции (вложенный вызов подхватывает открытую транзакцию)
 func (m *Manager) Do(ctx context.Context, fn func(ctx context.Context) error) error {
 	if _, ok := ctx.Value(txKey{}).(pgx.Tx); ok {
 		return fn(ctx)
@@ -83,7 +78,7 @@ func (m *Manager) Do(ctx context.Context, fn func(ctx context.Context) error) er
 	return nil
 }
 
-// ExtractQuerier достаёт из контекста активную транзакцию, а если её нет — возвращает пул.
+// достаём активную транзакцию из контекста, а если её нет — возвращаем пул
 func ExtractQuerier(ctx context.Context, pool *pgxpool.Pool) Querier {
 	if tx, ok := ctx.Value(txKey{}).(pgx.Tx); ok {
 		return tx

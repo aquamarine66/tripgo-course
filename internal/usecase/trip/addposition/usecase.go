@@ -9,13 +9,24 @@ import (
 	"github.com/aquamarine66/tripgo-course/internal/model"
 )
 
+// дополнительная настройка юзкейса без ломки базового конструктора
+type Option func(*UseCase)
+
+// подключаем рассылку сохранённых координат активным подписчикам
+func WithBroadcaster(b positionBroadcaster) Option {
+	return func(u *UseCase) {
+		u.broadcaster = b
+	}
+}
+
 // сохраняет новую точку маршрута, двигает last_position_at в транзакции и снимает поездку с очереди опроса
 type UseCase struct {
-	repo      positionRepository
-	txManager txManager
-	canceler  queueCanceler
-	metrics   positionMetrics
-	now       func() time.Time
+	repo        positionRepository
+	txManager   txManager
+	canceler    queueCanceler
+	metrics     positionMetrics
+	broadcaster positionBroadcaster
+	now         func() time.Time
 }
 
 // собираем юзкейс добавления координаты
@@ -24,8 +35,9 @@ func New(
 	txManager txManager,
 	canceler queueCanceler,
 	metrics positionMetrics,
+	opts ...Option,
 ) *UseCase {
-	return &UseCase{
+	uc := &UseCase{
 		repo:      repo,
 		txManager: txManager,
 		canceler:  canceler,
@@ -34,6 +46,12 @@ func New(
 			return time.Now().UTC().Truncate(time.Microsecond)
 		},
 	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(uc)
+		}
+	}
+	return uc
 }
 
 // валидируем координату, в одной транзакции пишем её и обновляем last_position_at, после коммита чистим очередь
@@ -72,6 +90,9 @@ func (u *UseCase) Execute(ctx context.Context, in model.CreatePositionInput) (*m
 
 	if u.canceler != nil {
 		u.canceler.Cancel(in.TripID)
+	}
+	if u.broadcaster != nil {
+		u.broadcaster.Publish(pos)
 	}
 	if u.metrics != nil {
 		u.metrics.IncPositionSaved(ctx)
